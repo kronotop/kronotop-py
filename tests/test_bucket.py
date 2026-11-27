@@ -920,8 +920,8 @@ def test_insert_into_a_missing_bucket(session):
         session.bucket.insert(MISSING, {"name": "Alice"})
 
 
-def test_a_query_is_sent_as_json():
-    """The query is JSON whatever ``input_type`` says. See ``_query_args``."""
+def test_a_query_is_sent_as_bson():
+    """The query is BSON whatever ``input_type`` says. See ``_query_args``."""
     args = _query_args(
         "BUCKET.QUERY",
         "users",
@@ -934,11 +934,11 @@ def test_a_query_is_sent_as_json():
         None,
         None,
     )
-    assert args == ["BUCKET.QUERY", "users", '{"age": {"$gt": 20}}']
+    assert args == ["BUCKET.QUERY", "users", encode({"age": {"$gt": 20}})]
 
 
 def test_a_query_keeps_object_ids():
-    """Extended JSON, so an ``_id`` in a query stays an ObjectId."""
+    """BSON, so an ``_id`` in a query stays an ObjectId."""
     oid = ObjectId()
     args = _query_args(
         "BUCKET.QUERY",
@@ -952,7 +952,7 @@ def test_a_query_keeps_object_ids():
         None,
         None,
     )
-    assert args[2] == f'{{"_id": {{"$oid": "{oid}"}}}}'
+    assert args[2] == encode({"_id": oid})
 
 
 def test_a_query_with_every_option():
@@ -971,7 +971,7 @@ def test_a_query_with_every_option():
     assert args == [
         "BUCKET.QUERY",
         "users",
-        "{}",
+        encode({}),
         "SORTBY",
         "age",
         "DESC",
@@ -979,7 +979,7 @@ def test_a_query_with_every_option():
         "score",
         "ASC",
         "PROJECTION",
-        '{"name": 1}',
+        encode({"name": 1}),
         "BATCH",
         10,
         "LIMIT",
@@ -1005,7 +1005,7 @@ def test_a_query_with_close():
         "prod",
         close=True,
     )
-    assert args == ["BUCKET.QUERY", "users", "{}", "NAMESPACE", "prod", "CLOSE"]
+    assert args == ["BUCKET.QUERY", "users", encode({}), "NAMESPACE", "prod", "CLOSE"]
 
 
 @pytest.mark.integration
@@ -1341,7 +1341,7 @@ def test_a_delete_takes_batch_and_collation_alone():
     assert args == [
         "BUCKET.DELETE",
         "users",
-        "{}",
+        encode({}),
         "BATCH",
         10,
         "COLLATION",
@@ -1366,7 +1366,7 @@ def test_an_update_takes_sort_batch_and_collation():
     assert args == [
         "BUCKET.UPDATE",
         "users",
-        '{"status": "pending"}',
+        encode({"status": "pending"}),
         '{"$set": {"status": "active"}}',
         "SORTBY",
         "age",
@@ -2110,7 +2110,7 @@ def test_a_vector_search_with_every_option():
         "FILTER",
         '{"label": "beta"}',
         "PROJECTION",
-        '{"label": 1}',
+        encode({"label": 1}),
         "TOP",
         5,
         "THRESHOLD",

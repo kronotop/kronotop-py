@@ -490,12 +490,12 @@ def _query_args(
     ``BUCKET.UPDATE`` and sits between the query and the options. ``close`` is
     the ``CLOSE`` flag, which ``BUCKET.EXPLAIN`` rejects.
 
-    The query and the update go out as extended JSON, whatever ``input_type``
-    says, because that attribute covers ``BUCKET.INSERT`` alone. The server
-    tells JSON and BSON apart itself. The projection and the collation are
-    JSON only.
+    ``input_type`` covers ``BUCKET.INSERT`` alone and changes nothing here.
+    The query and the projection go out as BSON, the update as extended JSON,
+    and the server tells the two formats apart itself. The collation is JSON
+    only.
     """
-    args: list[Any] = [command, bucket, dumps(query)]
+    args: list[Any] = [command, bucket, encode(query)]
     if update is not None:
         args.append(dumps(update))
     if sort is not None:
@@ -503,7 +503,7 @@ def _query_args(
     if result_sort is not None:
         args.extend(("RESULTSORT", result_sort[0], result_sort[1].upper()))
     if projection is not None:
-        args.extend(("PROJECTION", dumps(projection)))
+        args.extend(("PROJECTION", encode(projection)))
     if batch is not None:
         args.extend(("BATCH", batch))
     if limit is not None:
@@ -577,12 +577,12 @@ def _vector_args(
 ) -> list[Any]:
     """Build a ``BUCKET.VECTOR`` call.
 
-    The vector goes out as little-endian 32 bit floats, four bytes per
+    The vector goes out as little-endian 32-bit floats, four bytes per
     dimension. The server also reads a JSON array, but its code marks that
     form as a development aid, so this client does not send it.
 
-    The filter and the projection go out as extended JSON, as in
-    ``_query_args``. An option left at ``None`` is not sent. The client
+    The filter goes out as extended JSON. The projection goes out as BSON, as
+    in ``_query_args``. An option left at ``None`` is not sent. The client
     rejects ``top=0``, because the server reads ``TOP 0`` as its default of
     10.
     """
@@ -599,7 +599,7 @@ def _vector_args(
     if filter_ is not None:
         args.extend(("FILTER", dumps(filter_)))
     if projection is not None:
-        args.extend(("PROJECTION", dumps(projection)))
+        args.extend(("PROJECTION", encode(projection)))
     if top is not None:
         args.extend(("TOP", top))
     if threshold is not None:
