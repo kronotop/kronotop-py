@@ -158,6 +158,12 @@ def test_an_index_sends_only_what_was_set():
         "selector": "age",
         "bson_type": "int32",
     }
+    index = SingleFieldIndex("price", "double", direction="desc", nulls="first")
+    assert index.to_dict() == {
+        "bson_type": "double",
+        "direction": "desc",
+        "nulls": "first",
+    }
     assert VectorIndex("embedding", 3, "cosine", name="emb").to_dict() == {
         "field": "embedding",
         "dimensions": 3,
@@ -170,11 +176,18 @@ def test_a_compound_index_keeps_the_field_order():
     fields = [
         CompoundIndexField("a", "string"),
         CompoundIndexField("b", "int32", multi_key=True),
+        CompoundIndexField("c", "double", direction="desc", nulls="first"),
     ]
     assert CompoundIndex(fields, unique=True).to_dict() == {
         "fields": [
             {"selector": "a", "bson_type": "string"},
             {"selector": "b", "bson_type": "int32", "multi_key": True},
+            {
+                "selector": "c",
+                "bson_type": "double",
+                "direction": "desc",
+                "nulls": "first",
+            },
         ],
         "unique": True,
     }
@@ -611,6 +624,8 @@ def test_describe_index(session, bucket):
     assert description["index_type"] == "single_field"
     assert description["selector"] == "age"
     assert description["bson_type"] == "INT32"
+    assert description["direction"] == "ASC"
+    assert description["nulls"] == "FIRST"
     assert description["status"] in ("WAITING", "BUILDING")
     assert description["unique"] is False
     assert description["collation"] == {}
@@ -618,15 +633,31 @@ def test_describe_index(session, bucket):
 
 
 @pytest.mark.integration
+def test_describe_a_descending_index(session, bucket):
+    """A descending index keeps nulls last unless ``nulls`` says otherwise."""
+    index = SingleFieldIndex("age", "int32", direction="desc", name="idx")
+    description = described(session, bucket, index)
+    assert description["direction"] == "DESC"
+    assert description["nulls"] == "LAST"
+
+
+@pytest.mark.integration
 def test_describe_a_compound_index(session, bucket):
     index = CompoundIndex(
-        [CompoundIndexField("status", "string"), CompoundIndexField("age", "int32")],
+        [
+            CompoundIndexField("status", "string"),
+            CompoundIndexField("age", "int32", direction="desc", nulls="first"),
+        ],
         name="idx_status_age",
     )
     description = described(session, bucket, index)
     assert description["index_type"] == "compound"
     assert [f["selector"] for f in description["fields"]] == ["status", "age"]
     assert description["fields"][1]["bson_type"] == "INT32"
+    assert [(f["direction"], f["nulls"]) for f in description["fields"]] == [
+        ("ASC", "FIRST"),
+        ("DESC", "FIRST"),
+    ]
     assert description["unique"] is False
 
 
@@ -932,7 +963,6 @@ def test_a_query_is_sent_as_bson():
         None,
         None,
         None,
-        None,
     )
     assert args == ["BUCKET.QUERY", "users", encode({"age": {"$gt": 20}})]
 
@@ -950,7 +980,6 @@ def test_a_query_keeps_object_ids():
         None,
         None,
         None,
-        None,
     )
     assert args[2] == encode({"_id": oid})
 
@@ -961,8 +990,7 @@ def test_a_query_with_every_option():
         "users",
         {},
         None,
-        ("age", "desc"),
-        ("score", "asc"),
+        [("age", "desc")],
         {"name": 1},
         10,
         5,
@@ -975,9 +1003,6 @@ def test_a_query_with_every_option():
         "SORTBY",
         "age",
         "DESC",
-        "RESULTSORT",
-        "score",
-        "ASC",
         "PROJECTION",
         encode({"name": 1}),
         "BATCH",
@@ -989,13 +1014,43 @@ def test_a_query_with_every_option():
     ]
 
 
+def test_a_sort_on_two_fields():
+    """A comma goes out as a token of its own between two pairs."""
+    args = _query_args(
+        "BUCKET.QUERY",
+        "users",
+        {},
+        None,
+        [("status", "asc"), ("age", "desc")],
+        None,
+        None,
+        None,
+        None,
+    )
+    assert args == [
+        "BUCKET.QUERY",
+        "users",
+        encode({}),
+        "SORTBY",
+        "status",
+        "ASC",
+        ",",
+        "age",
+        "DESC",
+    ]
+
+
+def test_an_empty_sort_is_not_sent():
+    args = _query_args("BUCKET.QUERY", "users", {}, None, [], None, None, None, None)
+    assert args == ["BUCKET.QUERY", "users", encode({})]
+
+
 def test_a_query_with_close():
     """``CLOSE`` is a flag, and it goes last, as in the server syntax."""
     args = _query_args(
         "BUCKET.QUERY",
         "users",
         {},
-        None,
         None,
         None,
         None,
@@ -1155,18 +1210,40 @@ def test_query_with_a_projection(session, bucket):
 def test_query_with_a_sort(session, bucket):
     """``_id`` is the one field ``SORTBY`` always has an order for."""
     ids = session.bucket.insert(bucket, {"n": 1}, {"n": 2}, {"n": 3})
-    with session.bucket.query(bucket, {}, sort=("_id", "desc")) as cursor:
+    with session.bucket.query(bucket, {}, sort=[("_id", "desc")]) as cursor:
         assert [document["_id"] for document in cursor.batch] == sorted(
             ids, reverse=True
         )
 
 
 @pytest.mark.integration
-def test_query_with_a_result_sort(session, bucket):
-    """``RESULTSORT`` sorts one batch in memory, so it needs no index."""
-    session.bucket.insert(bucket, {"n": 2}, {"n": 1}, {"n": 3})
-    with session.bucket.query(bucket, {}, result_sort=("n", "asc")) as cursor:
-        assert [document["n"] for document in cursor.batch] == [1, 2, 3]
+def test_query_with_a_sort_on_two_fields(session, buckets):
+    """Two fields need a compound index with the same directions, or all the
+    opposite. An index
+    given to ``create`` is ready with the bucket."""
+    bucket = buckets(create=False)
+    index = CompoundIndex(
+        [
+            CompoundIndexField("status", "string"),
+            CompoundIndexField("age", "int32", direction="desc"),
+        ]
+    )
+    session.bucket.create(bucket, indexes=[index])
+    session.bucket.insert(
+        bucket,
+        {"status": "pending", "age": 19},
+        {"status": "active", "age": 25},
+        {"status": "pending", "age": 33},
+        {"status": "active", "age": 40},
+    )
+    sort = [("status", "asc"), ("age", "desc")]
+    with session.bucket.query(bucket, {}, sort=sort) as cursor:
+        assert [(d["status"], d["age"]) for d in cursor.batch] == [
+            ("active", 40),
+            ("active", 25),
+            ("pending", 33),
+            ("pending", 19),
+        ]
 
 
 @pytest.mark.integration
@@ -1210,15 +1287,14 @@ def test_explain(session, bucket):
 
 @pytest.mark.integration
 def test_explain_an_index_scan(session, bucket):
-    """The docs render the operand one way and the server another, so only
-    its presence is asserted."""
+    """The operand is a placeholder for the first value of the query."""
     plan = session.bucket.explain(bucket, {"_id": ObjectId()})["plan"]
     assert plan["nodeType"] == "IndexScan"
     assert plan["scanType"] == "INDEX_SCAN"
     assert plan["index"] == "primary-index"
     assert plan["selector"] == "_id"
     assert plan["operator"] == "EQ"
-    assert "operand" in plan
+    assert plan["operand"] == "?0"
 
 
 @pytest.mark.integration
@@ -1290,7 +1366,9 @@ def test_explain_with_a_collation(session, bucket):
 def test_explain_with_a_sort(session, bucket):
     """A sort reaches the planner: the index that gives the order is walked
     end to end, so the bounds are ``None`` on either protocol."""
-    plan = (session.bucket.explain(bucket, {}, sort=("_id", "desc"), batch=10))["plan"]
+    plan = (session.bucket.explain(bucket, {}, sort=[("_id", "desc")], batch=10))[
+        "plan"
+    ]
     assert plan["nodeType"] == "RangeScan"
     assert plan["selector"] == "_id"
     assert plan["lowerBound"] is None
@@ -1333,7 +1411,6 @@ def test_a_delete_takes_batch_and_collation_alone():
         None,
         None,
         None,
-        None,
         10,
         None,
         Collation("tr"),
@@ -1356,8 +1433,7 @@ def test_an_update_takes_sort_batch_and_collation():
         "users",
         {"status": "pending"},
         {"$set": {"status": "active"}},
-        ("age", "desc"),
-        None,
+        [("age", "desc")],
         None,
         10,
         None,
@@ -1386,7 +1462,6 @@ def test_an_update_document_keeps_object_ids():
         "users",
         {},
         {"$set": {"owner": oid}},
-        None,
         None,
         None,
         None,
@@ -1745,7 +1820,7 @@ def test_update_with_a_sort(session, bucket):
     """``_id`` is the one field ``SORTBY`` always has an order for."""
     ids = session.bucket.insert(bucket, {"n": 1}, {"n": 2})
     with session.bucket.update(
-        bucket, {}, {"$set": {"seen": True}}, sort=("_id", "desc"), batch=1
+        bucket, {}, {"$set": {"seen": True}}, sort=[("_id", "desc")], batch=1
     ) as cursor:
         assert cursor.batch == [max(ids)]
 
@@ -2235,7 +2310,7 @@ def test_insert_sends_the_namespace_before_the_documents():
 
 def test_a_query_sends_the_namespace_last():
     args = _query_args(
-        "BUCKET.QUERY", "users", {}, None, None, None, None, None, 5, None, "app"
+        "BUCKET.QUERY", "users", {}, None, None, None, None, 5, None, "app"
     )
     assert args[-4:] == ["LIMIT", 5, "NAMESPACE", "app"]
 

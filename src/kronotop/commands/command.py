@@ -148,7 +148,7 @@ class CommandCommands(CommandsBase):
         One filter at most, sent as ``FILTERBY``. ``module`` is ``MODULE`` and
         always gives an empty list, there are no modules. ``category`` is
         ``ACLCAT`` without the ``@``, unknown gives an empty list. ``pattern``
-        is ``PATTERN``, a case insensitive glob. Two filters are a ``syntax
+        is ``PATTERN``, a case-insensitive glob. Two filters are a ``syntax
         error`` on the server.
         """
         args: list[str] = []

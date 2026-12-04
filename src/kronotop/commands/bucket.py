@@ -60,6 +60,7 @@ __all__ = [
     "Cursor",
     "DistanceFunction",
     "IndexSpec",
+    "NullPosition",
     "ObjectIdBatch",
     "Operation",
     "QueryBatch",
@@ -147,6 +148,12 @@ BsonType = Literal[
 #: How a vector index measures similarity, as ``distance`` spells it.
 DistanceFunction = Literal["cosine", "euclidean", "dot_product"]
 
+#: Direction of a sort, as ``SORTBY`` and an index field spell it.
+SortDirection = Literal["asc", "desc"]
+
+#: Where an index keeps null and missing values, as ``nulls`` spells it.
+NullPosition = Literal["first", "last"]
+
 
 @dataclass(frozen=True)
 class SingleFieldIndex(_Spec):
@@ -159,6 +166,7 @@ class SingleFieldIndex(_Spec):
     ```python
     SingleFieldIndex("email", "string", unique=True)
     SingleFieldIndex("tags", "string", multi_key=True)
+    SingleFieldIndex("price", "double", direction="desc")
     ```
     """
 
@@ -167,6 +175,11 @@ class SingleFieldIndex(_Spec):
     #: Type of the indexed values. A value of another type is not indexed.
     bson_type: BsonType
     _: KW_ONLY
+    #: Order of the index entries. The server default is ``asc``.
+    direction: SortDirection | None = None
+    #: Where null and missing values are kept. The server default is ``first``
+    #: for ``asc`` and ``last`` for ``desc``.
+    nulls: NullPosition | None = None
     #: Index each element of an array on its own.
     multi_key: bool | None = None
     #: Reject a document whose value is already in the index. Cannot be
@@ -199,6 +212,11 @@ class CompoundIndexField(_Spec):
     #: Type of the indexed values.
     bson_type: BsonType
     _: KW_ONLY
+    #: Order of this field in the index. The server default is ``asc``.
+    direction: SortDirection | None = None
+    #: Where null and missing values are kept. The server default is ``first``
+    #: for ``asc`` and ``last`` for ``desc``.
+    nulls: NullPosition | None = None
     #: Index each element of an array on its own. One field per index at most.
     multi_key: bool | None = None
 
@@ -292,16 +310,13 @@ class BucketLocation(NamedTuple):
 
     #: One record per shard, in the order the server sends them.
     shards: list[ShardLocation]
-    #: Member id -> the ``host:port`` it accepts clients on. The first address
-    #: is the preferred one. A standby is in here too.
+    #: Maps each member id to the ``host:port`` addresses it accepts clients
+    #: on. The first address is the preferred one. A standby is in here too.
     members: dict[str, tuple[str, ...]]
 
 
-#: Direction of a sort, as ``SORTBY`` and ``RESULTSORT`` spell it.
-SortDirection = Literal["asc", "desc"]
-
-#: One field and one direction, e.g. ``("age", "desc")``. Kronotop sorts on a
-#: single field.
+#: One field and one direction, e.g. ``("age", "desc")``. ``sort`` takes a
+#: list of them.
 SortSpec = tuple[str, SortDirection]
 
 #: The kind of cursor a command opened.
@@ -474,8 +489,7 @@ def _query_args(
     bucket: str,
     query: Mapping[str, Any],
     update: Mapping[str, Any] | None,
-    sort: SortSpec | None,
-    result_sort: SortSpec | None,
+    sort: Sequence[SortSpec] | None,
     projection: Mapping[str, Any] | None,
     batch: int | None,
     limit: int | None,
@@ -490,6 +504,9 @@ def _query_args(
     ``BUCKET.UPDATE`` and sits between the query and the options. ``close`` is
     the ``CLOSE`` flag, which ``BUCKET.EXPLAIN`` rejects.
 
+    ``sort`` goes out as ``SORTBY status ASC , age DESC``, with the comma as a
+    token of its own. An empty ``sort`` is not sent.
+
     ``input_type`` covers ``BUCKET.INSERT`` alone and changes nothing here.
     The query and the projection go out as BSON, the update as extended JSON,
     and the server tells the two formats apart itself. The collation is JSON
@@ -498,10 +515,12 @@ def _query_args(
     args: list[Any] = [command, bucket, encode(query)]
     if update is not None:
         args.append(dumps(update))
-    if sort is not None:
-        args.extend(("SORTBY", sort[0], sort[1].upper()))
-    if result_sort is not None:
-        args.extend(("RESULTSORT", result_sort[0], result_sort[1].upper()))
+    if sort:
+        args.append("SORTBY")
+        for position, (field, direction) in enumerate(sort):
+            if position:
+                args.append(",")
+            args.extend((field, direction.upper()))
     if projection is not None:
         args.extend(("PROJECTION", encode(projection)))
     if batch is not None:
@@ -992,14 +1011,16 @@ class BucketCommands(CommandsBase):
         A dict with ``str`` keys. ``index_type`` is ``single_field``,
         ``compound`` or ``vector`` and decides the rest. Every kind has ``id``,
         ``status`` and ``statistics``, a dict with ``cardinality``. A
-        single-field index has ``selector``, ``bson_type``, ``unique`` and
-        ``collation``. A compound index has ``fields``, one dict with
-        ``selector`` and ``bson_type`` per field, in order. A vector index has
-        ``selector``, ``dimensions`` and ``distance``.
+        single-field index has ``selector``, ``bson_type``, ``direction``,
+        ``nulls``, ``unique`` and ``collation``. A compound index has
+        ``fields``, one dict with ``selector``, ``bson_type``, ``direction``
+        and ``nulls`` per field, in order. A vector index has ``selector``,
+        ``dimensions`` and ``distance``.
 
-        ``bson_type``, ``status`` and ``distance`` come in upper case, as the
-        server spells them. ``unique`` and the collation flags are ``bool`` on
-        both protocols, and a collation that was never set is ``{}``.
+        ``bson_type``, ``status``, ``direction``, ``nulls`` and ``distance``
+        come in upper case, as the server spells them. ``unique`` and the
+        collation flags are ``bool`` on both protocols, and a collation that
+        was never set is ``{}``.
 
         ``status`` is ``WAITING`` or ``BUILDING`` after :meth:`create_index`,
         ``READY`` once the build is done, at once for an index :meth:`create`
@@ -1148,9 +1169,10 @@ class BucketCommands(CommandsBase):
     ) -> Awaitable[bool]: ...
 
     def remove(self, bucket: str, *, namespace: str | None = None) -> Any:
-        """``BUCKET.REMOVE``. Mark ``bucket`` as removed.
+        """``BUCKET.REMOVE``. Mark ``bucket`` as removed, the first step of a
+        deletion.
 
-        The first half of a deletion. The bucket stops answering commands and
+        The bucket stops answering commands and
         background work on it stops, but the data and the name stay until
         ``purge``. A second ``remove`` raises
         :class:`~kronotop.exceptions.BucketBeingRemovedError`.
@@ -1168,10 +1190,11 @@ class BucketCommands(CommandsBase):
     ) -> Awaitable[bool]: ...
 
     def purge(self, bucket: str, *, namespace: str | None = None) -> Any:
-        """``BUCKET.PURGE``. Delete ``bucket`` for good.
+        """``BUCKET.PURGE``. Delete ``bucket`` for good, the second step of a
+        deletion.
 
-        The second half of a deletion. ``remove`` has to run first, or the
-        server refuses with a plain ``redis.ResponseError``.
+        ``remove`` has to run first, or the server refuses with a plain
+        ``redis.ResponseError``.
 
         Every shard has to have seen the removal, and Kronotop waits about five
         seconds for that. Otherwise this raises
@@ -1227,8 +1250,7 @@ class BucketCommands(CommandsBase):
         bucket: str,
         query: Mapping[str, Any],
         *,
-        sort: SortSpec | None = None,
-        result_sort: SortSpec | None = None,
+        sort: Sequence[SortSpec] | None = None,
         projection: Mapping[str, Any] | None = None,
         batch: int | None = None,
         limit: int | None = None,
@@ -1243,8 +1265,7 @@ class BucketCommands(CommandsBase):
         bucket: str,
         query: Mapping[str, Any],
         *,
-        sort: SortSpec | None = None,
-        result_sort: SortSpec | None = None,
+        sort: Sequence[SortSpec] | None = None,
         projection: Mapping[str, Any] | None = None,
         batch: int | None = None,
         limit: int | None = None,
@@ -1258,8 +1279,7 @@ class BucketCommands(CommandsBase):
         bucket: str,
         query: Mapping[str, Any],
         *,
-        sort: SortSpec | None = None,
-        result_sort: SortSpec | None = None,
+        sort: Sequence[SortSpec] | None = None,
         projection: Mapping[str, Any] | None = None,
         batch: int | None = None,
         limit: int | None = None,
@@ -1275,11 +1295,14 @@ class BucketCommands(CommandsBase):
         A cursor read to the end closes itself. Close one you stop reading
         early.
 
-        ``sort`` is ``SORTBY``, a field and a direction such as
-        ``("age", "desc")``. It needs an index that gives that order, which
-        then holds across every batch. ``result_sort`` is ``RESULTSORT``. It
-        sorts each batch in memory, needs no index and says nothing about the
-        order between batches. Both may be given, on two different fields.
+        ``sort`` is ``SORTBY``, a list of ``(field, direction)`` pairs such as
+        ``[("status", "asc"), ("age", "desc")]``. A later field decides only
+        when the earlier ones are equal. The order holds across every batch.
+        One field needs an index that gives that order. Two or more need a
+        compound index whose fields follow the sort fields from the left. An
+        index field with an equality filter in the query does not count. The
+        directions are all the same as in the index, or all the opposite, and
+        the index has no multi-key field.
 
         ``projection`` picks the fields of the reply. ``{"name": 1}`` keeps
         those, ``{"email": 0}`` drops those, and the two forms mix only for
@@ -1289,7 +1312,7 @@ class BucketCommands(CommandsBase):
         attribute ``batch`` decides. ``limit`` caps the whole cursor, ``0``
         means no limit, and the reply that reaches it carries cursor id ``-1``,
         see :attr:`Cursor.closed`. ``collation`` is the string ordering
-        of the query and does not reach ``sort``.
+        of the query and does not change the ``sort`` order.
 
         ``close`` is ``CLOSE``, for a caller that needs one batch. The reply
         carries the first batch and cursor id ``-1``, and no cursor stays in
@@ -1306,7 +1329,6 @@ class BucketCommands(CommandsBase):
             query,
             None,
             sort,
-            result_sort,
             projection,
             batch,
             limit,
@@ -1326,7 +1348,7 @@ class BucketCommands(CommandsBase):
         bucket: str,
         query: Mapping[str, Any],
         *,
-        sort: SortSpec | None = None,
+        sort: Sequence[SortSpec] | None = None,
         batch: int | None = None,
         limit: int | None = None,
         collation: Collation | dict[str, Any] | None = None,
@@ -1339,7 +1361,7 @@ class BucketCommands(CommandsBase):
         bucket: str,
         query: Mapping[str, Any],
         *,
-        sort: SortSpec | None = None,
+        sort: Sequence[SortSpec] | None = None,
         batch: int | None = None,
         limit: int | None = None,
         collation: Collation | dict[str, Any] | None = None,
@@ -1351,7 +1373,7 @@ class BucketCommands(CommandsBase):
         bucket: str,
         query: Mapping[str, Any],
         *,
-        sort: SortSpec | None = None,
+        sort: Sequence[SortSpec] | None = None,
         batch: int | None = None,
         limit: int | None = None,
         collation: Collation | dict[str, Any] | None = None,
@@ -1372,7 +1394,9 @@ class BucketCommands(CommandsBase):
         its ``filters``, and ``Union`` and ``OrderedConcat`` their
         ``children``. A ``predicate`` has a ``type`` of ``PREDICATE``,
         ``AND``, ``OR`` or ``ALWAYS_TRUE``. Keys are ``str`` and booleans
-        ``bool`` on both protocols.
+        ``bool`` on both protocols. An operand or a bound that comes from the
+        query reads ``?0``, ``?1`` and so on, numbered by the position of the
+        value in the query.
 
         ``is_cached`` is ``True`` when a query command already ran the same
         structure and operators, whatever the values. This command never fills
@@ -1385,7 +1409,6 @@ class BucketCommands(CommandsBase):
             query,
             None,
             sort,
-            None,
             None,
             batch,
             limit,
@@ -1452,7 +1475,6 @@ class BucketCommands(CommandsBase):
             None,
             None,
             None,
-            None,
             batch,
             limit,
             collation,
@@ -1470,7 +1492,7 @@ class BucketCommands(CommandsBase):
         query: Mapping[str, Any],
         update: Mapping[str, Any],
         *,
-        sort: SortSpec | None = None,
+        sort: Sequence[SortSpec] | None = None,
         batch: int | None = None,
         limit: int | None = None,
         collation: Collation | dict[str, Any] | None = None,
@@ -1485,7 +1507,7 @@ class BucketCommands(CommandsBase):
         query: Mapping[str, Any],
         update: Mapping[str, Any],
         *,
-        sort: SortSpec | None = None,
+        sort: Sequence[SortSpec] | None = None,
         batch: int | None = None,
         limit: int | None = None,
         collation: Collation | dict[str, Any] | None = None,
@@ -1499,7 +1521,7 @@ class BucketCommands(CommandsBase):
         query: Mapping[str, Any],
         update: Mapping[str, Any],
         *,
-        sort: SortSpec | None = None,
+        sort: Sequence[SortSpec] | None = None,
         batch: int | None = None,
         limit: int | None = None,
         collation: Collation | dict[str, Any] | None = None,
@@ -1518,10 +1540,10 @@ class BucketCommands(CommandsBase):
 
         Each batch holds the :class:`bson.ObjectId` of the documents it
         modified, and ``batch`` is how many come back per batch. A matched
-        document the update left as it was is not in there. An upsert counts
+        document that the update did not change is not in the batch. An
+        upsert counts
         as one toward ``limit``, and with ``close`` the command updates the
-        first batch and leaves no cursor. An update has no ``result_sort`` and
-        no ``projection``.
+        first batch and leaves no cursor. An update has no ``projection``.
 
         Outside a transaction each batch is committed at once. Inside
         ``BEGIN``/``COMMIT`` nothing changes before the commit, and
@@ -1533,7 +1555,6 @@ class BucketCommands(CommandsBase):
             query,
             update,
             sort,
-            None,
             None,
             batch,
             limit,
@@ -1605,10 +1626,10 @@ class BucketCommands(CommandsBase):
         ``threshold`` drops a result with a lower score. ``filter_`` is
         ``FILTER``, a query mapping applied after the ranking, and the server
         walks the graph until ``top`` results pass it or
-        ``max_scan_candidates`` are seen. The underscore keeps the builtin
-        ``filter`` in reach. ``overquery`` is a multiplier of ``1.0`` or more
-        that makes the walk look at more candidates. ``projection`` is as in
-        :meth:`query`. An option left at ``None`` is not sent.
+        ``max_scan_candidates`` are seen. The trailing underscore avoids
+        shadowing the builtin ``filter``. ``overquery`` is a multiplier of
+        ``1.0`` or more that makes the walk look at more candidates. ``projection`` is
+        as in :meth:`query`. An option left at ``None`` is not sent.
 
         Under ``protocol=2`` the score arrives as 8 raw bytes, so a client
         with ``decode_responses=True`` fails to decode them, as with

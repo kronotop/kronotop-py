@@ -183,8 +183,9 @@ class ZMapCommands(CommandsBase):
         whole namespace. It travels as ``*``, so a key named ``*`` cannot be a
         boundary.
 
-        Without ``limit`` the server returns at most 100 pairs. ``reverse``
-        walks in descending key order, so ``limit`` then keeps the last pairs.
+        Without ``limit`` the server returns at most 100 pairs. ``limit=0``
+        returns every pair in one reply. ``reverse`` walks in descending key
+        order, so ``limit`` then keeps the last pairs.
 
         The selectors move the boundaries. ``begin_key_selector`` defaults to
         ``"first_greater_or_equal"`` and ``end_key_selector`` to
@@ -343,10 +344,10 @@ class ZMapCommands(CommandsBase):
     ) -> Awaitable[bool]: ...
 
     def inc_i64(self, key: KeyT, value: int, *, namespace: str | None = None) -> Any:
-        """``ZINC.I64``. Add ``value`` to ``key``. Negative to subtract.
+        """``ZINC.I64``. Add ``value`` to ``key``. A negative ``value`` subtracts.
 
-        FoundationDB's ``ADD`` mutation, so it writes without reading first
-        and two sessions incrementing the same key never conflict. A key that
+        It uses FoundationDB's ``ADD`` mutation, so it writes without reading
+        first and two sessions incrementing the same key never conflict. A key that
         is not there starts at zero. Overflow wraps, so one more than
         ``2**63 - 1`` is ``-(2**63)``.
 
@@ -403,7 +404,7 @@ class ZMapCommands(CommandsBase):
     ) -> Awaitable[bool]: ...
 
     def inc_f64(self, key: KeyT, value: float, *, namespace: str | None = None) -> Any:
-        """``ZINC.F64``. Add ``value`` to ``key``. Negative to subtract.
+        """``ZINC.F64``. Add ``value`` to ``key``. A negative ``value`` subtracts.
 
         FoundationDB has no atomic add for a double, so the server reads the
         key before it writes. Two sessions incrementing the same key can
@@ -494,7 +495,7 @@ class ZMapCommands(CommandsBase):
     def inc_d128(
         self, key: KeyT, value: Decimal | int | str, *, namespace: str | None = None
     ) -> Any:
-        """``ZINC.D128``. Add ``value`` to ``key``. Negative to subtract.
+        """``ZINC.D128``. Add ``value`` to ``key``. A negative ``value`` subtracts.
 
         Like ``inc_f64``, the server reads the key before it writes, so two
         sessions incrementing the same key can conflict. A key that is not
@@ -582,7 +583,8 @@ class ZMapCommands(CommandsBase):
 
         ``"set_versionstamped_value"`` wants ``param`` to hold 10 empty bytes
         where the versionstamp goes, then a 4 byte little-endian offset that
-        says where they start. The offset is consumed. The server only knows
+        says where they start. The server strips the offset before it stores
+        the value. The server only knows
         the versionstamp at commit time, so reading the key before ``COMMIT``
         raises ``ACCESSED_UNREADABLE``.
 
@@ -614,7 +616,8 @@ class ZMapCommands(CommandsBase):
         The signal carries no value, so read the key with ``get`` after each
         one. The usual shape is a loop of ``watch``, ``get``, ``watch``.
 
-        The watch follows the value. Writing the same content back may not
+        A watch fires when the value changes, not on every write. Writing the
+        same content back may not
         wake it, and deleting a key that is already gone does not. Two changes
         before the signal make one wake. Changes between one signal and the
         next ``watch`` are lost.
